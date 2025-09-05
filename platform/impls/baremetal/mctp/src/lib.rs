@@ -5,8 +5,8 @@
 use mctp::{Eid, Error, MsgIC, MsgType, Result, Tag};
 use mctp_estack::Stack;
 
-pub use mctp_estack::AppCookie;
 pub use mctp_estack::fragment::Fragmenter;
+pub use mctp_estack::AppCookie;
 
 pub const MAX_LISTENER_HANDLES: usize = 64;
 pub const MAX_REQUEST_HANDLES: usize = 64;
@@ -61,8 +61,22 @@ impl<S: Sender> Router<S> {
 
     /// update the stack, returning after how many milliseconds update has to be called again
     pub fn update(&mut self, now_millis: u64) -> Result<u32> {
-        // TODO: Handle timeouts
-        self.stack.update(now_millis).map(|x| x.0 as u32)
+        // stack.update will check for all reassemblers with incomplete packets if they are expired
+        let (next, mut expired) = self.stack.update(now_millis)?;
+        // TODO: is this the correct way to get the timeout we need? Or do we need to introduce transport abstractions first?
+        match self.sender.get_timeout() {
+            Some(timeout) => {
+                if timeout <= now_millis {
+                    expired = true;
+                }
+            }
+            None => expired = false,
+        }
+
+        // Wake pending listeners
+        if expired {}
+
+        Ok(next as u32)
     }
 
     /// Provide an incoming packet to the router.
@@ -146,6 +160,9 @@ impl<S: Sender> Router<S> {
         self.stack.set_eid(eid.0)
     }
 
+    /// Send a messge of type `typ` to and endpoint with EID `eid`. The message is associated with `cookie`.
+    /// The message is passed as a slice of buffers (`bufs`) and automatically fragmented if necessary.
+    /// A message needs to be fragmented, if it exceeds the MTU of the underlying transport.
     pub fn send(
         &mut self,
         eid: Eid,
@@ -226,6 +243,8 @@ pub trait Sender {
     fn send(&mut self, fragmenter: Fragmenter, payload: &[u8]) -> Result<Tag>;
     /// Get the MTU of a MCTP packet fragment (without transport headers)
     fn get_mtu(&self) -> usize;
+    /// Get the transport binding timeout. May be None by Spec (DSP0236:889)
+    fn get_timeout(&self) -> Option<u64>;
 }
 
 /// Function to create a router unique AppCookie for listeners
@@ -303,6 +322,10 @@ mod test {
         fn get_mtu(&self) -> usize {
             255
         }
+
+        fn get_timeout(&self) -> Option<u64> {
+            Some(1)
+        }
     }
 
     /// Test the creation of request and listener handles (`AppCookies`)
@@ -320,10 +343,9 @@ mod test {
         // we expect the value to be MAX_LISTENER_HANDLES (request table index 0 + offset)
         let req = router.req(Eid(112));
         assert!(req.is_ok());
-        assert!(
-            req.as_ref()
-                .is_ok_and(|x| x.0 == crate::MAX_LISTENER_HANDLES)
-        );
+        assert!(req
+            .as_ref()
+            .is_ok_and(|x| x.0 == crate::MAX_LISTENER_HANDLES));
 
         router
             .unbind(listener.unwrap())
